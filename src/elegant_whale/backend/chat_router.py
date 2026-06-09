@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import AsyncGenerator
 
 import httpx
@@ -21,6 +22,42 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage]
+
+
+def _missing_obo_token_error(auth_mode: str) -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail=(
+            f"auth_mode={auth_mode} requires the X-Forwarded-Access-Token header. "
+            "It is set automatically on deployed Databricks Apps for SSO users."
+        ),
+    )
+
+
+def _is_databricks_app_runtime() -> bool:
+    return bool(os.getenv("DATABRICKS_APP_NAME"))
+
+
+def _resolve_chat_client(
+    auth_mode: str,
+    obo_token: str | None,
+    app_client: WorkspaceClient,
+) -> tuple[WorkspaceClient, str]:
+    if auth_mode == "obo":
+        if not obo_token:
+            raise _missing_obo_token_error(auth_mode)
+        return WorkspaceClient(token=obo_token, auth_type="pat"), "obo"
+
+    if auth_mode == "app_sp":
+        return app_client, "app_sp"
+
+    if obo_token:
+        return WorkspaceClient(token=obo_token, auth_type="pat"), "obo"
+
+    if _is_databricks_app_runtime():
+        raise _missing_obo_token_error(auth_mode)
+
+    return app_client, "app_sp"
 
 
 async def _stream_agent_response(
@@ -63,28 +100,7 @@ async def chat(
     config: Dependencies.Config,
 ):
     obo_token = headers_dep.token.get_secret_value() if headers_dep.token else None
-
-    if config.auth_mode == "obo":
-        if not obo_token:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "auth_mode=obo requires the X-Forwarded-Access-Token header. "
-                    "It is set automatically on deployed Databricks Apps for SSO users."
-                ),
-            )
-        client = WorkspaceClient(token=obo_token, auth_type="pat")
-        mode_used = "obo"
-    elif config.auth_mode == "app_sp":
-        client = ws
-        mode_used = "app_sp"
-    else:  # auto
-        if obo_token:
-            client = WorkspaceClient(token=obo_token, auth_type="pat")
-            mode_used = "obo"
-        else:
-            client = ws
-            mode_used = "app_sp"
+    client, mode_used = _resolve_chat_client(config.auth_mode, obo_token, ws)
 
     logger.info(f"chat: auth_mode={config.auth_mode} resolved={mode_used}")
     host = client.config.host.rstrip("/")
